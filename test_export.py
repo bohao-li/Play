@@ -1,96 +1,157 @@
+#!/usr/bin/env python3
+# pyre-strict
+
+"""
+Demo showing how torch.cond works for export with data-dependent control flow.
+This illustrates the same pattern we used in LookupPostProcessModule.
+"""
+
 import torch
-import torch.nn as nn
-from torch.fx import symbolic_trace
+from torch import nn
 from torch.export import export
 
-# Step 1: Define a simple PyTorch module
-class SimpleModel(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv1 = nn.Conv2d(3, 16, kernel_size=3, padding=1)
-        self.relu = nn.ReLU()
-        self.conv2 = nn.Conv2d(16, 32, kernel_size=3, padding=1)
-        self.pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.fc = nn.Linear(32, 10)
+
+class BadModel(nn.Module):
+    """This will FAIL to export due to data-dependent control flow."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Boolean indexing creates symbolic dimension
+        mask = x > 0
+        filtered = x[mask]  # Shape becomes [u0] - symbolic!
+
+        # This fails: can't evaluate if u0 != 0
+        if filtered.size(0) != 0:
+            return filtered * 2
+        else:
+            return torch.zeros(1)
+
+
+class GoodModel(nn.Module):
+    """
+    This WORKS with export using torch.cond.
     
-    def forward(self, x, y, bool_flag):
-        if bool_flag:
-            x = x + 1
-            
-        if x.shape[0] == 1:
-            x = x + 1
-            
-        if x.mean() > 1:
-            x = x + 1
-            
-        if y is not None:
-            x = x + y
+    Key pattern: This matches what we did in LookupPostProcessModule.
+    We filter data, then apply conditional logic based on the filtered result.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Step 1: Boolean indexing creates symbolic dimension
+        mask = x > 0
+        filtered = x[mask]  # Shape becomes [u0] - symbolic!
+
+        # Step 2: Conditional transformation using torch.cond
+        # This is where regular 'if' would fail, but torch.cond works
+        def _apply_transform(data: torch.Tensor) -> torch.Tensor:
+            # True branch: apply transformation
+            return data * 2
+
+        def _no_transform(data: torch.Tensor) -> torch.Tensor:
+            # False branch: must return same shape, so clone
+            # This prevents aliasing which torch.cond doesn't allow
+            return data.clone()
+
+        transformed = torch.cond(
+            filtered.size(0) != 0,  # Symbolic condition: is u0 != 0?
+            _apply_transform,
+            _no_transform,
+            (filtered,),
+        )
         
-        x = self.conv1(x)
-        x = self.relu(x)
-        x = self.conv2(x)
-        x = self.relu(x)
-        x = self.pool(x)
-        x = torch.flatten(x, 1)
-        x = self.fc(x)
-        return x
-
-# Step 2: Create model instance
-model = SimpleModel()
-model.eval()
-
-# Step 3: Create example input
-example_input = torch.randn(1, 3, 224, 224)
-example_y = torch.randn(1, 3, 224, 224)
+        # Step 3: Return the result
+        return transformed
 
 
-# Step 4: FX Trace
-print("=" * 50)
-print("FX TRACE")
-print("=" * 50)
-traced_model = symbolic_trace(model, concrete_args=(example_input, None, True))
-print("\nTraced Graph:")
-print(traced_model.graph)
+def demo_bad_model() -> None:
+    """Show that BadModel fails to export."""
+    print("=" * 80)
+    print("Testing BadModel (regular if statement)...")
+    print("=" * 80)
 
-# BUT the model ignores your input!
-output1 = traced_model(torch.randn(1, 3, 224, 224), example_y, True)
-output2 = traced_model(torch.zeros(1, 3, 224, 224), example_y, True)  # Different input
-output3 = traced_model(torch.ones(1, 3, 224, 224), example_y, True)   # Different input
+    model = BadModel()
+    example_input = (torch.tensor([1.0, -2.0, 3.0, -4.0, 5.0]),)
 
-print(torch.allclose(output1, output2))  # True - all outputs identical!
-print(torch.allclose(output2, output3))  # True - because input is ignored!
+    try:
+        exported = export(model, example_input)
+        print("✅ Export succeeded (unexpected!)")
+    except Exception as e:
+        print(f"❌ Export failed (expected):")
+        print(f"   Error type: {type(e).__name__}")
+        print(f"   Message: {str(e)[:200]}...")
+        print()
 
-# # Test the traced model
-# with torch.no_grad():
-#     output_traced = traced_model(example_input)
-#     print(f"\nTraced model output shape: {output_traced.shape}")
 
-# # Step 5: Export
-# print("\n" + "=" * 50)
-# print("TORCH EXPORT")
-# print("=" * 50)
+def demo_good_model() -> None:
+    """Show that GoodModel exports successfully and examine the graph."""
+    print("=" * 80)
+    print("Testing GoodModel (torch.cond)...")
+    print("=" * 80)
 
-# # torch.export requires dynamic shapes specification
-# exported_program = export(model, (example_input, True, {"key": 1}))
+    model = GoodModel()
+    example_input = (torch.tensor([1.0, -2.0, 3.0, -4.0, 5.0]),)
 
-# print("\nExported Program:")
-# print(exported_program)
+    try:
+        exported = export(model, example_input)
+        print("✅ Export succeeded!")
+        print()
 
-# # You can also see the exported graph
-# print("\nExported Graph Module:")
-# print(exported_program.graph_module)
+        # Show the exported graph structure
+        print("-" * 80)
+        print("EXPORTED GRAPH STRUCTURE:")
+        print("-" * 80)
+        print(exported.graph)
+        print()
 
-# # Test the exported model
-# with torch.no_grad():
-#     output_exported = exported_program.module()(example_input, True)
-#     print(f"\nExported model output shape: {output_exported.shape}")
+        # Show what happens with actual execution
+        print("-" * 80)
+        print("RUNTIME EXECUTION:")
+        print("-" * 80)
 
-# # Verify outputs match
-# print("\n" + "=" * 50)
-# print("VERIFICATION")
-# print("=" * 50)
-# with torch.no_grad():
-#     output_original = model(example_input, True)
-#     print(f"Original output shape: {output_original.shape}")
-#     # print(f"Outputs match (traced): {torch.allclose(output_original, output_traced, atol=1e-5)}")
-#     print(f"Outputs match (exported): {torch.allclose(output_original, output_exported, atol=1e-5)}")
+        # Test case 1: Input with positive values (non-empty after filtering)
+        test_input1 = torch.tensor([1.0, -2.0, 3.0])
+        print(f"Input: {test_input1}")
+        print(f"Output: {exported.module()(test_input1)}")
+        print(f"Expected: filtered positive values * 2 = {test_input1[test_input1 > 0] * 2}")
+        print()
+
+        # Test case 2: Input with no positive values (empty after filtering)
+        test_input2 = torch.tensor([-1.0, -2.0, -3.0])
+        print(f"Input: {test_input2}")
+        print(f"Output: {exported.module()(test_input2)}")
+        print(f"Expected: zeros (since no positive values)")
+        print()
+
+    except Exception as e:
+        print(f"❌ Export failed (unexpected!):")
+        print(f"   Error: {e}")
+
+
+def main() -> None:
+    print("\n")
+    print("=" * 80)
+    print("TORCH.COND EXPORT DEMONSTRATION")
+    print("=" * 80)
+    print()
+    print("This demo shows:")
+    print("1. How boolean indexing creates symbolic dimensions")
+    print("2. Why regular 'if' statements fail with symbolic dimensions")
+    print("3. How torch.cond handles data-dependent control flow")
+    print("4. What the exported graph looks like")
+    print()
+
+    # demo_bad_model()
+    demo_good_model()
+
+    print("=" * 80)
+    print("KEY INSIGHTS:")
+    print("=" * 80)
+    print("• Boolean indexing (x[mask]) creates symbolic dimensions (e.g., [u0])")
+    print("• Regular 'if' statements can't evaluate symbolic conditions at trace time")
+    print("• torch.cond traces BOTH branches into the graph")
+    print("• The exported graph contains a 'cond' operator with two subgraphs")
+    print("• At runtime, the condition is evaluated and the correct branch executes")
+    print("=" * 80)
+    print()
+
+
+if __name__ == "__main__":
+    main()
